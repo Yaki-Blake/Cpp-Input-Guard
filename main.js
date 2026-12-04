@@ -78,52 +78,257 @@ const DEFAULT_SETTINGS = {
 
 /* ================================================================
  * 一、代码上下文判定
- * ================================================================ */
+ * ================================================================
+ *
+ * 代码块里写的是 C++ 源码，不是 Markdown 正文：`arr[5]`、`int* p`、
+ * `#include <iostream>`、`a == b` 在块里本来就该原样保留。所以「光标是不是
+ * 在代码块里」这一问必须判得准——判漏一处，块里的代码就会被多写一个反斜杠。
+ *
+ * 1.15.0 之前只认「顶格的三反引号 / 三波浪号」，下面这些写法全部漏判，
+ * 结果在块里打字照样被转义：
+ *
+ *   > ```cpp                 引用块里的围栏
+ *   - 例子                    列表项里缩进的围栏
+ *       ```cpp
+ *   正文
+ *
+ *       int* p;              4 空格 / 制表符缩进的代码块
+ *
+ * 现在统一走一台逐行状态机（codeLineFlags），输入拦截、粘贴与批量修复共用同一份
+ * 判定结果，避免「打字跳过、一键修复又改回去」这种前后不一致。
+ */
+
+const TAB_WIDTH = 4;
+
+// 列表项：`- x` / `* x` / `1. x` / `1) x`（行首缩进任意）
+const LIST_ITEM_RE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+|$)/;
+
+// 剥掉引用块标记 `>`（可嵌套 `> >`），返回容器之后的内容
+function stripContainerPrefix(line) {
+	let i = 0;
+	const len = line.length;
+	for (;;) {
+		let j = i;
+		while (j < len && (line.charAt(j) === ' ' || line.charAt(j) === '\t')) j++;
+		if (j >= len || line.charAt(j) !== '>') break;
+		j++;
+		if (line.charAt(j) === ' ') j++;
+		i = j;
+	}
+	return i === 0 ? line : line.slice(i);
+}
+
+// 视觉缩进：制表符按 4 列对齐算，别让 `\t` 被当成 1 列
+function visualIndent(text) {
+	let n = 0;
+	for (let i = 0; i < text.length; i++) {
+		const c = text.charAt(i);
+		if (c === ' ') n++;
+		else if (c === '\t') n += TAB_WIDTH - (n % TAB_WIDTH);
+		else break;
+	}
+	return n;
+}
 
 /*
- * 判断一行是否为「围栏代码块边界」，返回 '`' / '~' / null。
- * 关键：按 CommonMark 规范，围栏起始标记之后不能含有同种字符。
- * 否则 ```` ```有个建议...``` ```` 这种「一行内用三个反引号包裹文字」
- * 会被误判成代码块开始，导致其后所有内容被跳过不处理。
+ * 这一行是不是围栏的开始行？返回 { ch, len, indent } 或 null。
+ *
+ * 按 CommonMark：反引号围栏的 info string 里不允许再出现反引号，
+ * 否则 ```` ```有个建议…``` ```` 这种「一行内用反引号包裹文字」会被当成块开始，
+ * 其后所有内容白白跳过不处理。波浪号围栏没有这条限制。
  */
-function matchFence(line) {
-	let m = line.match(/^\s{0,3}(`{3,})[^`]*$/);
-	if (m) return m[1].charAt(0);
-	m = line.match(/^\s{0,3}(~{3,})[^~]*$/);
-	if (m) return m[1].charAt(0);
-	return null;
+function matchFenceOpen(text) {
+	const m = text.match(/^[ \t]*(`{3,}|~{3,})(.*)$/);
+	if (!m) return null;
+	const ch = m[1].charAt(0);
+	if (ch === '`' && m[2].indexOf('`') !== -1) return null;
+	const indent = visualIndent(text.slice(0, m.index + m[0].length - m[1].length - m[2].length));
+	return { ch, len: m[1].length, indent };
 }
 
-// 光标是否处于未闭合的围栏代码块（``` 或 ~~~）中
-function isInsideFencedBlock(editor, lineIndex, ch) {
-	let openFence = null;
-	for (let i = 0; i < lineIndex; i++) {
-		const c = matchFence(editor.getLine(i));
-		if (!c) continue;
-		if (openFence === null) openFence = c;
-		else if (openFence === c) openFence = null;
-	}
-
-	// 光标所在行本身是围栏行时，按列位置区分「标记之前 / 之后」
-	const curLine = editor.getLine(lineIndex);
-	const curChar = matchFence(curLine);
-	if (curChar) {
-		const markerLen = curLine.match(/^\s{0,3}(`{3,}|~{3,})/)[0].length;
-		if (typeof ch === 'number' && ch <= markerLen) return openFence !== null;
-		if (openFence === null) return true;
-		if (openFence === curChar) return false;
-	}
-
-	return openFence !== null;
+// 这一行是不是 fence 的闭合行：同种字符、长度不短于开围栏、其后只有空白
+function isFenceClose(text, fence) {
+	const m = text.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+	if (!m) return false;
+	return m[1].charAt(0) === fence.ch && m[1].length >= fence.len;
 }
 
-// 光标是否落在行内代码中（该行内左侧反引号数量为奇数）
+/*
+ * 逐行算「这一行是否位于代码块内」，返回与 lines 等长的布尔数组。
+ *
+ * 状态：fence（打开的围栏）、inIndented（缩进代码块）、listStack（列表内容缩进栈）。
+ * 判定顺序：围栏 → 列表项 → 列表续行 → 缩进代码块 → 正文。
+ */
+function codeLineFlags(lines) {
+	const flags = new Array(lines.length).fill(false);
+	let fence = null;
+	let inIndented = false;
+	let prevBlank = true;
+	const listStack = [];
+
+	for (let i = 0; i < lines.length; i++) {
+		const text = stripContainerPrefix(lines[i]);
+		const blank = text.trim() === '';
+
+		// 围栏一旦打开，直到闭合行都算代码（含空行、含闭合行本身）
+		if (fence) {
+			flags[i] = true;
+			if (isFenceClose(text, fence)) fence = null;
+			continue;
+		}
+
+		if (blank) {
+			// 缩进代码块里的空行仍属代码；另外「刚敲完 4 个空格、还没打第一个字符」
+			// 的那一行也是缩进代码块的入口——否则用户在块首敲 `<` 会被当场转义。
+			const blankIndent = visualIndent(text);
+			const listTopForBlank = listStack.length ? listStack[listStack.length - 1] : -1;
+			if (inIndented || (listTopForBlank < 0 && blankIndent >= TAB_WIDTH)) {
+				flags[i] = true;
+				inIndented = true;
+			} else {
+				flags[i] = false;
+			}
+			prevBlank = true;
+			continue;
+		}
+
+		const indent = visualIndent(text);
+		const listTop = listStack.length ? listStack[listStack.length - 1] : -1;
+
+		// 围栏：顶格（≤3 列）必认；缩进更深时，只有在当前列表的内容范围内才算
+		// （列表项里的 ``` 常缩进 2~6 列，只按顶格判断会整个漏掉）
+		const open = matchFenceOpen(text);
+		if (open && open.indent <= Math.max(3, listTop >= 0 ? listTop + 3 : 3)) {
+			fence = open;
+			flags[i] = true;
+			inIndented = false;
+			prevBlank = false;
+			continue;
+		}
+
+		// 列表项本身：记下它的「内容缩进」，供后面的续行与围栏判断用
+		const mList = text.match(LIST_ITEM_RE);
+		if (mList) {
+			const markerIndent = visualIndent(mList[1]);
+			const gapRaw = mList[3] === undefined || mList[3] === '' ? 1 : visualIndent(mList[3]);
+			const gap = gapRaw >= 1 && gapRaw <= 4 ? gapRaw : 1;
+			const content = markerIndent + mList[2].length + gap;
+			while (listStack.length && listStack[listStack.length - 1] > markerIndent) listStack.pop();
+			listStack.push(content);
+			flags[i] = false;
+			inIndented = false;
+			prevBlank = false;
+			continue;
+		}
+
+		// 空行之后缩进回退到列表内容外 → 这一层列表结束了
+		if (prevBlank && listStack.length) {
+			while (listStack.length && indent < listStack[listStack.length - 1]) listStack.pop();
+		}
+		const topList = listStack.length ? listStack[listStack.length - 1] : -1;
+
+		// 列表续行：缩进达到内容缩进，或紧贴列表项的下一行（惰性续行）
+		if (topList >= 0 && (indent >= topList || !prevBlank)) {
+			flags[i] = false;
+			inIndented = false;
+			prevBlank = false;
+			continue;
+		}
+
+		// 缩进代码块：不在列表里，且 4 空格 / 一个制表符起头
+		if (topList < 0 && indent >= TAB_WIDTH) {
+			flags[i] = true;
+			inIndented = true;
+			prevBlank = false;
+			continue;
+		}
+
+		flags[i] = false;
+		inIndented = false;
+		prevBlank = false;
+	}
+	return flags;
+}
+
+// 光标所在行是否位于代码块（围栏 / 缩进代码块）中
+function isInsideCodeBlock(editor, lineIndex) {
+	const count = typeof editor.lineCount === 'function' ? editor.lineCount() : lineIndex + 1;
+	const upTo = Math.max(0, Math.min(lineIndex, count - 1));
+	const lines = [];
+	for (let i = 0; i <= upTo; i++) lines.push(editor.getLine(i) || '');
+	const flags = codeLineFlags(lines);
+	return !!flags[upTo];
+}
+
+/*
+ * 行内代码区间：返回 [{ start, end }]，start/end 含两侧反引号。
+ *
+ * 按 CommonMark 的做法：N 个反引号开头，必须由**同样长度**的 N 个反引号闭合。
+ * 旧版用 /(`+[^`]*`+)/ 切分，遇到 ``a`b`` 这种「双反引号里包单反引号」会切错，
+ * 把代码内容当正文转义掉。
+ *
+ * sameLineClose=true 时（只用于「光标在不在行内代码里」）：还没敲下闭合反引号的那
+ * 一段也算代码，一直到行尾。用户刚打完开头那个 ` 正准备写 `arr[5]`，此刻若按
+ * CommonMark 严格判定为普通文字，`[` 会被当场转义，闭合反引号一落又成了坏源码。
+ * 批量修复不能用这个宽松档——那里未闭合的反引号本来就没有代码含义。
+ */
+function inlineCodeRanges(line, sameLineClose) {
+	const runs = [];
+	const re = /`+/g;
+	let m;
+	while ((m = re.exec(line)) !== null) runs.push({ start: m.index, len: m[0].length });
+
+	const ranges = [];
+	let k = 0;
+	while (k < runs.length) {
+		const open = runs[k];
+		let close = -1;
+		for (let j = k + 1; j < runs.length; j++) {
+			if (runs[j].len === open.len) {
+				close = j;
+				break;
+			}
+		}
+		if (close === -1) {
+			if (sameLineClose) {
+				// 未闭合：一直算到行尾，且光标可以停在行尾（justTypedEnd = true）
+				ranges.push({ start: open.start, end: line.length, openEnded: true });
+				break;
+			}
+			k++; // 没闭合就当普通反引号，继续往后找
+			continue;
+		}
+		const closeRun = runs[close];
+		ranges.push({ start: open.start, end: closeRun.start + closeRun.len });
+		k = close + 1;
+	}
+	return ranges;
+}
+
+/*
+ * 把一行拆成 [正文, `代码`, 正文, `代码`, …]；偶数索引是正文段，
+ * 奇数索引是**含两侧反引号原样**的代码段，因此 parts.join('') 一定还原原行。
+ */
+function splitOutsideInlineCode(line) {
+	const parts = [];
+	let last = 0;
+	for (const r of inlineCodeRanges(line)) {
+		if (r.start < last) continue;
+		parts.push(line.slice(last, r.start));
+		parts.push(line.slice(r.start, r.end));
+		last = r.end;
+	}
+	parts.push(line.slice(last));
+	return parts;
+}
+
+// 光标是否落在行内代码中（含两侧反引号之内；紧贴闭合反引号右侧即算出界）
 function isInsideInlineCode(lineText, ch) {
-	let ticks = 0;
-	for (let i = 0; i < ch && i < lineText.length; i++) {
-		if (lineText.charAt(i) === '`') ticks++;
+	for (const r of inlineCodeRanges(lineText, true)) {
+		// 开反引号之后、闭合反引号之内；未闭合的代码允许光标停在行尾
+		if (ch > r.start && (ch < r.end || (r.openEnded && ch === r.end))) return true;
 	}
-	return ticks % 2 === 1;
+	return false;
 }
 
 /* ================================================================
@@ -549,9 +754,10 @@ function hashRunNeedsEscape(text, runStart, len, o) {
 }
 
 // 逐段处理一行：反引号包裹的段原样保留，其余段执行转义
-function escapeOutsideInlineCode(line, counter, opts) {	const o = opts || {};
+function escapeOutsideInlineCode(line, counter, opts) {
+	const o = opts || {};
 
-	const parts = line.split(/(`+[^`]*`+)/g); // 偶数索引 = 非代码段
+	const parts = splitOutsideInlineCode(line); // 偶数索引 = 非代码段
 
 	// 行首列表圆点豁免：`* `（星号 + 空格）位于行首时保留为列表标记。
 	// 列表标记必然出现在行首，且其前只可能是空白（不会有 < / [ 被插入反斜杠），
@@ -648,16 +854,19 @@ function repairText(text, options) {
 			highlight: true,
 			italic: true,
 			underscore: true,
+			skipCode: true,
 		},
 		options || {}
 	);
 	const counter = { n: 0 };
 	const lines = text.split('\n');
 	const out = new Array(lines.length);
-	let openFence = null;
 
 	// 属性块整块跳过：里面的 tags / 列表是数据，不是正文语法
 	const fm = frontmatterRange(lines);
+
+	// 代码块（围栏 + 缩进）整块跳过：块里是源码，转义会把代码写坏
+	const inCode = opts.skipCode ? codeLineFlags(lines) : null;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
@@ -667,17 +876,8 @@ function repairText(text, options) {
 			continue;
 		}
 
-		// 围栏行本身不改，只切换状态
-		const c = matchFence(line);
-		if (c) {
-			if (openFence === null) openFence = c;
-			else if (openFence === c) openFence = null;
-			out[i] = line;
-			continue;
-		}
-
-		// 代码块内部不改
-		if (openFence !== null) {
+		// 代码块的行（含围栏行本身）一行都不改
+		if (inCode && inCode[i]) {
 			out[i] = line;
 			continue;
 		}
@@ -938,36 +1138,34 @@ function unrepairLine(line, counter, o) {
 /*
  * 还原整篇文档的过度转义；返回 { text, count }
  *
- * 围栏代码块内部整行跳过（与正向修复一致）。
+ * 代码块（围栏 + 缩进代码块）内部整行跳过，与正向修复共用同一套判定。
  * 行内代码段（`...`）不参与，避免把代码里的字面反斜杠删掉。
  */
 function unrepairText(text, options) {
-	const o = Object.assign({ hashScope: 'directives', hashAllowSet: new Set() }, options || {});
+	const o = Object.assign(
+		{ hashScope: 'directives', hashAllowSet: new Set(), skipCode: true },
+		options || {}
+	);
 	const counter = { n: 0 };
 	const lines = text.split('\n');
 	const out = new Array(lines.length);
-	let openFence = null;
 
 	// 属性块单独走一条规则：早先版本把 `tags: [C++, STL]` 也转义了
 	unrepairFrontmatter(lines, counter);
 
+	// 代码块（围栏 + 缩进）整块跳过：块里的反斜杠是 C++ 字面量，删不得
+	const inCode = o.skipCode ? codeLineFlags(lines) : null;
+
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
 
-		const c = matchFence(line);
-		if (c) {
-			if (openFence === null) openFence = c;
-			else if (openFence === c) openFence = null;
-			out[i] = line;
-			continue;
-		}
-		if (openFence !== null) {
+		if (inCode && inCode[i]) {
 			out[i] = line;
 			continue;
 		}
 
 		// 行内代码段原样保留，只处理段外
-		const parts = line.split(/(`+[^`]*`+)/g);
+		const parts = splitOutsideInlineCode(line);
 		for (let k = 0; k < parts.length; k += 2) {
 			parts[k] = unrepairLine(parts[k], counter, o);
 		}
@@ -1378,7 +1576,8 @@ class BracketShieldPlugin extends Plugin {
 		const editor = view.editor;
 		const cursor = editor.getCursor();
 
-		if (s.skipFencedBlocks && isInsideFencedBlock(editor, cursor.line, cursor.ch)) return;
+		// 代码块（围栏 / 缩进 / 列表与引用里嵌套的围栏）里粘代码：原样落地
+		if (s.skipFencedBlocks && isInsideCodeBlock(editor, cursor.line)) return;
 		const lineText = editor.getLine(cursor.line);
 		if (s.skipInlineCode && isInsideInlineCode(lineText, cursor.ch)) return;
 		// 粘进属性块：那是数据，不该被正文规则改写
@@ -1421,7 +1620,8 @@ class BracketShieldPlugin extends Plugin {
 		const lineText = editor.getLine(cursor.line);
 		const ch = cursor.ch;
 
-		if (s.skipFencedBlocks && isInsideFencedBlock(editor, cursor.line, ch)) return;
+		// 代码块（围栏 / 缩进 / 列表与引用里嵌套的围栏）里写代码：一个字符都不改
+		if (s.skipFencedBlocks && isInsideCodeBlock(editor, cursor.line)) return;
 		if (s.skipInlineCode && isInsideInlineCode(lineText, ch)) return;
 		// 属性块里正在写的 `tags: [C++, STL]` 是数据：
 		// 早先版本在这里插入 \[ 会把属性直接写坏，现在整块不拦截。
@@ -1609,7 +1809,8 @@ class BracketShieldPlugin extends Plugin {
 			return;
 		}
 
-		if (s.skipFencedBlocks && isInsideFencedBlock(editor, cursor.line, cursor.ch)) return;
+		// 代码块（围栏 / 缩进 / 列表与引用里嵌套的围栏）里的 # 是源码，不补反斜杠
+		if (s.skipFencedBlocks && isInsideCodeBlock(editor, cursor.line)) return;
 		// 属性块内的 # 是标签数据，本来就该写成 `#cpp`，永不补反斜杠
 		if (isFrontmatterLine(editor, cursor.line)) return;
 		const scope = this.hashScope();
@@ -2058,7 +2259,11 @@ class BracketShieldSettingTab extends PluginSettingTab {
 
 		new Setting(containerEl)
 			.setName('跳过围栏代码块')
-			.setDesc('在 ``` / ~~~ 块内不转义，保持代码原样。')
+			.setDesc(
+				'代码块里写的是源码，一个字符都不改。围栏（``` / ~~~）不论顶格、' +
+					'缩进在列表项里，还是套在引用块里；以及 4 空格 / 制表符缩进的缩进代码块，' +
+					'都算在内。关掉后连代码块也一起转义。'
+			)
 			.addToggle((t) =>
 				t.setValue(this.plugin.settings.skipFencedBlocks).onChange(async (v) => {
 					this.plugin.settings.skipFencedBlocks = v;
